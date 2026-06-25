@@ -43,6 +43,11 @@ from tools.skills_hub import (
     BrowseShSource,
     SkillMeta,
 )
+from agent.skill_quality import (
+    build_catalogue_context,
+    placeholder_quality,
+    score_layer1,
+)
 import httpx
 
 OUTPUT_PATH = os.path.join(REPO_ROOT, "website", "static", "api", "skills-index.json")
@@ -50,7 +55,12 @@ INDEX_VERSION = 1
 
 
 def _meta_to_dict(meta: SkillMeta) -> dict:
-    """Convert a SkillMeta to a serializable dict."""
+    """Convert a SkillMeta to a serializable dict.
+
+    Emits a placeholder ``quality`` block so every entry carries the schema even
+    before scoring; ``apply_layer1_scores`` overwrites it with real Layer-1
+    values after the crawl (two-pass).
+    """
     return {
         "name": meta.name,
         "description": meta.description,
@@ -61,7 +71,22 @@ def _meta_to_dict(meta: SkillMeta) -> dict:
         "path": meta.path or "",
         "tags": meta.tags or [],
         "extra": meta.extra or {},
+        "quality": placeholder_quality(),
     }
+
+
+def apply_layer1_scores(skills: list) -> None:
+    """Two-pass Layer-1 scoring: stamp a ``quality`` block onto every entry.
+
+    Pass 1 (``build_catalogue_context``) computes catalogue-wide maxima for
+    popularity normalisation and the neutral median judge prior. Pass 2
+    (``score_layer1``) writes the deterministic ``quality`` block per entry,
+    overwriting the placeholder from ``_meta_to_dict``. Mutates ``skills`` in
+    place. Reproducible given identical inputs + scorer_version.
+    """
+    ctx = build_catalogue_context(skills)
+    for entry in skills:
+        entry["quality"] = score_layer1(entry, ctx)
 
 
 def crawl_source(source, source_name: str, limit: int) -> list:
@@ -108,8 +133,13 @@ def crawl_skills_sh(source: SkillsShSource) -> list:
     return list(all_skills.values())
 
 
-def _fetch_repo_tree(repo: str, auth: GitHubAuth) -> list:
-    """Fetch the recursive tree for a repo. Returns list of tree entries."""
+def _fetch_repo_tree(repo: str, auth: GitHubAuth) -> tuple:
+    """Fetch the recursive tree + repo metadata for a repo.
+
+    Returns ``(tree_entries, stargazers_count, pushed_at)``. ``stargazers_count``
+    / ``pushed_at`` come free from the same ``GET /repos/{repo}`` response (one
+    call per unique repo) and feed the Layer-1 popularity + recency axes.
+    """
     headers = auth.get_headers()
     try:
         resp = httpx.get(
@@ -117,8 +147,11 @@ def _fetch_repo_tree(repo: str, auth: GitHubAuth) -> list:
             headers=headers, timeout=15, follow_redirects=True,
         )
         if resp.status_code != 200:
-            return []
-        branch = resp.json().get("default_branch", "main")
+            return [], None, None
+        repo_meta = resp.json()
+        branch = repo_meta.get("default_branch", "main")
+        stars = repo_meta.get("stargazers_count")
+        pushed_at = repo_meta.get("pushed_at")
 
         resp = httpx.get(
             f"https://api.github.com/repos/{repo}/git/trees/{branch}",
@@ -126,13 +159,13 @@ def _fetch_repo_tree(repo: str, auth: GitHubAuth) -> list:
             headers=headers, timeout=30, follow_redirects=True,
         )
         if resp.status_code != 200:
-            return []
+            return [], stars, pushed_at
         data = resp.json()
         if data.get("truncated"):
-            return []
-        return data.get("tree", [])
+            return [], stars, pushed_at
+        return data.get("tree", []), stars, pushed_at
     except Exception:
-        return []
+        return [], None, None
 
 
 def batch_resolve_paths(skills: list, auth: GitHubAuth) -> list:
@@ -166,7 +199,18 @@ def batch_resolve_paths(skills: list, auth: GitHubAuth) -> list:
 
     # Fetch trees in parallel (up to 6 concurrent)
     def _resolve_repo(repo: str, entries: list):
-        tree = _fetch_repo_tree(repo, auth)
+        tree, stars, pushed_at = _fetch_repo_tree(repo, auth)
+
+        # Stamp repo-level popularity/recency inputs onto every entry of this
+        # repo (auditable raw inputs for the Layer-1 scorer). Done even when the
+        # tree is empty/truncated — the metadata call still succeeded.
+        for entry in entries:
+            extra = entry.setdefault("extra", {})
+            if stars is not None and "stars" not in extra:
+                extra["stars"] = stars
+            if pushed_at is not None and "pushed_at" not in extra:
+                extra["pushed_at"] = pushed_at
+
         if not tree:
             return 0
 
@@ -310,6 +354,11 @@ def main():
                     "github": 2, "well-known": 3, "clawhub": 4,
                     "browse-sh": 5, "claude-marketplace": 6, "lobehub": 7}
     deduped.sort(key=lambda s: (source_order.get(s["source"], 99), s["name"]))
+
+    # Layer-1 quality scoring (two-pass): compute catalogue maxima, then stamp a
+    # real `quality` block onto every entry, overwriting the _meta_to_dict
+    # placeholder. Deterministic given identical inputs + scorer_version.
+    apply_layer1_scores(deduped)
 
     # Build index
     index = {

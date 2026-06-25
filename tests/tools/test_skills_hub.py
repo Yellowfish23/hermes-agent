@@ -202,8 +202,9 @@ class TestSkillsShGroupings:
         )
         d = GitHubSource._meta_to_dict(meta)
         assert d["extra"] == {"category": "Inference AI"}
-        # Round-trips back through the cache deserialization path.
-        restored = SkillMeta(**d)
+        # Round-trips back through the cache deserialization path. _meta_to_dict
+        # now emits a Layer-1 `quality` block; from_dict drops the extra key.
+        restored = SkillMeta.from_dict(d)
         assert restored.extra == {"category": "Inference AI"}
 
 
@@ -785,6 +786,219 @@ class TestFindSkillInRepoTree:
         mock_get.return_value = MagicMock(status_code=404)
         result = self._source()._find_skill_in_repo_tree("owner/repo", "my-skill")
         assert result is None
+
+
+class TestGetRepoTreeMetadata:
+    """_get_repo_tree captures stargazers_count + pushed_at near-free (Layer-1)."""
+
+    def _source(self):
+        auth = MagicMock(spec=GitHubAuth)
+        auth.get_headers.return_value = {"Accept": "application/vnd.github.v3+json"}
+        return GitHubSource(auth=auth)
+
+    def _side_effect(self, repo, stars, pushed_at, tree_entries):
+        def _se(url, **kwargs):
+            resp = MagicMock()
+            if url.endswith(f"/repos/{repo}"):
+                resp.status_code = 200
+                resp.json = lambda: {
+                    "default_branch": "main",
+                    "stargazers_count": stars,
+                    "pushed_at": pushed_at,
+                }
+            elif "/git/trees/main" in url:
+                resp.status_code = 200
+                resp.json = lambda: {"tree": tree_entries}
+            else:
+                resp.status_code = 404
+            return resp
+        return _se
+
+    @patch("tools.skills_hub.httpx.get")
+    def test_repo_tree_carries_stars_and_pushed_at(self, mock_get):
+        tree = [{"path": "a/SKILL.md", "type": "blob"}]
+        mock_get.side_effect = self._side_effect(
+            "owner/repo", 1234, "2026-06-01T00:00:00Z", tree)
+
+        result = self._source()._get_repo_tree("owner/repo")
+        assert result is not None
+        default_branch, entries, stars, pushed_at = result
+        assert default_branch == "main"
+        assert entries == tree
+        assert stars == 1234
+        assert pushed_at == "2026-06-01T00:00:00Z"
+
+    @patch("tools.skills_hub.httpx.get")
+    def test_one_repos_call_per_unique_repo(self, mock_get):
+        """Scenario: GitHub /repos/{repo} is called at most once for a repo."""
+        tree = [
+            {"path": "skill-a/SKILL.md", "type": "blob"},
+            {"path": "skill-b/SKILL.md", "type": "blob"},
+        ]
+        mock_get.side_effect = self._side_effect(
+            "owner/repo", 50, "2026-05-01T00:00:00Z", tree)
+
+        src = self._source()
+        # Simulate N skills served by the same repo: repeated lookups.
+        src._get_repo_tree("owner/repo")
+        src._get_repo_tree("owner/repo")
+        src._find_skill_in_repo_tree("owner/repo", "skill-a")
+        src._find_skill_in_repo_tree("owner/repo", "skill-b")
+
+        repos_calls = [
+            c for c in mock_get.call_args_list
+            if c.args and c.args[0].endswith("/repos/owner/repo")
+        ]
+        assert len(repos_calls) == 1, (
+            f"expected one /repos/owner/repo call, got {len(repos_calls)}"
+        )
+
+    @patch("tools.skills_hub.httpx.get")
+    def test_missing_metadata_defaults(self, mock_get):
+        tree = [{"path": "a/SKILL.md", "type": "blob"}]
+        def _se(url, **kwargs):
+            resp = MagicMock()
+            if url.endswith("/repos/owner/repo"):
+                resp.status_code = 200
+                resp.json = lambda: {"default_branch": "main"}  # no stars/pushed_at
+            elif "/git/trees/main" in url:
+                resp.status_code = 200
+                resp.json = lambda: {"tree": tree}
+            else:
+                resp.status_code = 404
+            return resp
+        mock_get.side_effect = _se
+
+        result = self._source()._get_repo_tree("owner/repo")
+        assert result is not None
+        _branch, _entries, stars, pushed_at = result
+        assert stars is None
+        assert pushed_at is None
+
+
+class TestHermesIndexRanking:
+    """HermesIndexSource ranks matching entries by quality.score desc."""
+
+    def _source_with_index(self, skills):
+        from tools.skills_hub import HermesIndexSource
+        auth = MagicMock(spec=GitHubAuth)
+        src = HermesIndexSource(auth=auth)
+        src._index = {"skills": skills}
+        src._loaded = True
+        return src
+
+    def _entry(self, name, score, desc=None):
+        return {
+            "name": name,
+            "description": desc or f"{name} skill for pdf handling and conversion.",
+            "source": "github",
+            "identifier": f"owner/repo/{name}",
+            "trust_level": "community",
+            "repo": "owner/repo",
+            "path": name,
+            "tags": [],
+            "extra": {},
+            "quality": {"score": score, "structural": 0, "popularity": 0,
+                        "judge": 25, "verified": False, "signals": [],
+                        "content_hash": None, "scorer_version": "1.0",
+                        "scored_at": "2026-06-25T00:00:00Z"},
+        }
+
+    def test_search_ranks_high_score_first(self):
+        """Scenario: search ranks by quality score (A=80 above B=40)."""
+        skills = [
+            self._entry("skill-b-pdf", 40),
+            self._entry("skill-a-pdf", 80),
+        ]
+        src = self._source_with_index(skills)
+        results = src.search("pdf", limit=10)
+        names = [r.name for r in results]
+        assert names.index("skill-a-pdf") < names.index("skill-b-pdf")
+
+    def test_search_carries_quality_into_extra(self):
+        skills = [self._entry("skill-a-pdf", 77)]
+        src = self._source_with_index(skills)
+        results = src.search("pdf", limit=10)
+        assert results[0].extra.get("quality", {}).get("score") == 77
+
+    def test_search_top_n_by_score_not_match_order(self):
+        # With a limit of 1, the highest-scoring match wins even if listed last.
+        skills = [
+            self._entry("low-pdf", 10),
+            self._entry("mid-pdf", 50),
+            self._entry("top-pdf", 90),
+        ]
+        src = self._source_with_index(skills)
+        results = src.search("pdf", limit=1)
+        assert len(results) == 1
+        assert results[0].name == "top-pdf"
+
+
+class TestSkillMetaFromDict:
+    """SkillMeta.from_dict tolerates extra keys (e.g. the quality block)."""
+
+    def test_from_dict_ignores_unknown_keys(self):
+        d = {
+            "name": "x", "description": "d", "source": "github",
+            "identifier": "o/r/x", "trust_level": "community",
+            "repo": "o/r", "path": "x", "tags": [], "extra": {},
+            "quality": {"score": 50}, "resolved_github_id": "o/r/x",
+        }
+        meta = SkillMeta.from_dict(d)
+        assert meta.name == "x"
+        assert meta.identifier == "o/r/x"
+        # Unknown keys are dropped, not crashed on.
+        assert not hasattr(meta, "quality")
+
+    def test_from_dict_roundtrips_meta_to_dict_with_quality(self):
+        from tools.skills_hub import GitHubSource
+        meta = SkillMeta(
+            name="x", description="d", source="github",
+            identifier="o/r/x", trust_level="community", repo="o/r", path="x",
+        )
+        d = GitHubSource._meta_to_dict(meta)
+        assert "quality" in d
+        # Round-trip must not raise despite the extra key.
+        restored = SkillMeta.from_dict(d)
+        assert restored.identifier == "o/r/x"
+
+
+class TestInstallCountStructured:
+    """skills.sh installs / weekly_installs reach the entry as structured numbers."""
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("1234", 1234),
+        ("1,234", 1234),
+        ("1.2K", 1200),
+        ("1.2k", 1200),
+        ("3K", 3000),
+        ("12.5K", 12500),
+        ("0", 0),
+        (None, None),
+        ("", None),
+        ("garbage", None),
+    ])
+    def test_parse_install_count(self, raw, expected):
+        from tools.skills_hub import SkillsShSource
+        assert SkillsShSource._parse_install_count(raw) == expected
+
+    def test_detail_to_metadata_weekly_installs_is_numeric(self):
+        from tools.skills_hub import SkillsShSource
+        auth = MagicMock(spec=GitHubAuth)
+        auth.get_headers.return_value = {}
+        src = SkillsShSource(auth=auth)
+        detail = {"weekly_installs": "1.2K", "repo_url": "https://github.com/o/r"}
+        meta = src._detail_to_metadata("o/r/skill", detail)
+        assert meta["weekly_installs"] == 1200
+        assert isinstance(meta["weekly_installs"], int)
+
+    def test_detail_to_metadata_weekly_installs_absent_when_unparseable(self):
+        from tools.skills_hub import SkillsShSource
+        auth = MagicMock(spec=GitHubAuth)
+        auth.get_headers.return_value = {}
+        src = SkillsShSource(auth=auth)
+        meta = src._detail_to_metadata("o/r/skill", {"weekly_installs": "n/a"})
+        assert "weekly_installs" not in meta
 
 
 class TestWellKnownSkillSource:
@@ -1649,8 +1863,8 @@ class TestSkillMetaToDict:
         d = _skill_meta_to_dict(meta)
         assert d["name"] == "test"
         assert d["tags"] == ["a", "b"]
-        # Can reconstruct from dict
-        restored = SkillMeta(**d)
+        # Can reconstruct from dict (from_dict drops the Layer-1 quality block).
+        restored = SkillMeta.from_dict(d)
         assert restored.name == meta.name
         assert restored.trust_level == meta.trust_level
 

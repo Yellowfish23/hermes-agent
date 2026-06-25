@@ -22,11 +22,12 @@ import shutil
 import subprocess
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclasses_fields
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from hermes_constants import get_hermes_home
 from agent.skill_utils import is_excluded_skill_path
+from agent.skill_quality import placeholder_quality
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -78,6 +79,17 @@ class SkillMeta:
     path: Optional[str] = None
     tags: List[str] = field(default_factory=list)
     extra: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SkillMeta":
+        """Reconstruct from a serialised dict, ignoring unknown keys.
+
+        Cache serialisers may carry fields SkillMeta does not model (e.g. the
+        Layer-1 ``quality`` block or ``resolved_github_id``); dropping them keeps
+        round-trips robust instead of raising ``TypeError`` on an unexpected kwarg.
+        """
+        fields = {f.name for f in dataclasses_fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in fields})
 
 
 @dataclass
@@ -417,9 +429,11 @@ class GitHubSource(SkillSource):
         self.taps = list(self.DEFAULT_TAPS)
         if extra_taps:
             self.taps.extend(extra_taps)
-        # Per-instance cache: repo -> (default_branch, tree_entries)
-        # Survives within a single search/install flow, avoiding redundant API calls.
-        self._tree_cache: Dict[str, Tuple[str, List[dict]]] = {}
+        # Per-instance cache: repo -> (default_branch, tree_entries,
+        # stargazers_count, pushed_at). Survives within a single search/install
+        # flow, avoiding redundant API calls. stars/pushed_at come free from the
+        # same GET /repos/{repo} response and feed the Layer-1 quality scorer.
+        self._tree_cache: Dict[str, Tuple[str, List[dict], Optional[int], Optional[str]]] = {}
         # Per-repo cache of the optional skills.sh.json grouping sidecar,
         # mapping skill_name -> human-readable grouping title. ``None`` means
         # "fetched, no sidecar"; a missing key means "not fetched yet".
@@ -547,7 +561,7 @@ class GitHubSource(SkillSource):
         cache_key = f"{repo}_{path}".replace("/", "_").replace(" ", "_")
         cached = self._read_cache(cache_key)
         if cached is not None:
-            return [SkillMeta(**s) for s in cached]
+            return [SkillMeta.from_dict(s) for s in cached]
 
         url = f"https://api.github.com/repos/{repo}/contents/{path.rstrip('/')}"
         try:
@@ -587,16 +601,23 @@ class GitHubSource(SkillSource):
 
     # -- Repo tree cache (avoids redundant API calls) --
 
-    def _get_repo_tree(self, repo: str) -> Optional[Tuple[str, List[dict]]]:
+    def _get_repo_tree(
+        self, repo: str
+    ) -> Optional[Tuple[str, List[dict], Optional[int], Optional[str]]]:
         """Get cached or fresh repo tree.
 
-        Returns ``(default_branch, tree_entries)`` or ``None``.
+        Returns ``(default_branch, tree_entries, stargazers_count, pushed_at)``
+        or ``None``. ``stargazers_count`` / ``pushed_at`` come free from the same
+        ``GET /repos/{repo}`` response (previously discarded) and feed the
+        Layer-1 quality scorer; either may be ``None`` if the API omits it.
+
         A single install can call ``_download_directory_via_tree`` and
         ``_find_skill_in_repo_tree`` multiple times for the same repo — this
         cache eliminates the redundant ``GET /repos/{repo}`` +
         ``GET /repos/{repo}/git/trees/{branch}`` round-trips (previously up to
         6 duplicated pairs per install, consuming ~12 of the 60/hr
-        unauthenticated rate limit for nothing).
+        unauthenticated rate limit for nothing). One ``/repos/{repo}`` call per
+        unique repo regardless of how many skills that repo serves.
         """
         if repo in self._tree_cache:
             return self._tree_cache[repo]
@@ -612,7 +633,10 @@ class GitHubSource(SkillSource):
             if resp.status_code != 200:
                 self._check_rate_limit_response(resp)
                 return None
-            default_branch = resp.json().get("default_branch", "main")
+            repo_meta = resp.json()
+            default_branch = repo_meta.get("default_branch", "main")
+            stargazers_count = repo_meta.get("stargazers_count")
+            pushed_at = repo_meta.get("pushed_at")
         except (httpx.HTTPError, ValueError):
             return None
 
@@ -634,8 +658,8 @@ class GitHubSource(SkillSource):
             return None
 
         entries = tree_data.get("tree", [])
-        self._tree_cache[repo] = (default_branch, entries)
-        return (default_branch, entries)
+        self._tree_cache[repo] = (default_branch, entries, stargazers_count, pushed_at)
+        return (default_branch, entries, stargazers_count, pushed_at)
 
     def _check_rate_limit_response(self, resp: "httpx.Response") -> None:
         """Flag the instance as rate-limited when GitHub returns 403 + exhausted quota."""
@@ -676,7 +700,7 @@ class GitHubSource(SkillSource):
         cached = self._get_repo_tree(repo)
         if cached is None:
             return None
-        _default_branch, tree_entries = cached
+        _default_branch, tree_entries, _stars, _pushed_at = cached
 
         # Check if ANY entry lives under the target path
         prefix = f"{path}/"
@@ -750,7 +774,7 @@ class GitHubSource(SkillSource):
         cached = self._get_repo_tree(repo)
         if cached is None:
             return None
-        _default_branch, tree_entries = cached
+        _default_branch, tree_entries, _stars, _pushed_at = cached
 
         # Look for SKILL.md files inside directories named <skill_name>
         skill_md_suffix = f"/{skill_name}/SKILL.md"
@@ -870,6 +894,7 @@ class GitHubSource(SkillSource):
             "path": meta.path,
             "tags": meta.tags,
             "extra": meta.extra,
+            "quality": placeholder_quality(),
         }
 
     @staticmethod
@@ -1337,7 +1362,7 @@ class SkillsShSource(SkillSource):
         cache_key = f"skills_sh_search_{hashlib.md5(f'{query}|{limit}'.encode()).hexdigest()}"
         cached = _read_index_cache(cache_key)
         if cached is not None:
-            return [SkillMeta(**item) for item in cached][:limit]
+            return [SkillMeta.from_dict(item) for item in cached][:limit]
 
         try:
             resp = httpx.get(
@@ -1404,7 +1429,7 @@ class SkillsShSource(SkillSource):
         cache_key = "skills_sh_sitemap_v1"
         cached = _read_index_cache(cache_key)
         if cached is not None:
-            metas = [SkillMeta(**item) for item in cached]
+            metas = [SkillMeta.from_dict(item) for item in cached]
             return metas[:limit] if limit > 0 else metas
 
         # skills.sh serves the per-skill sitemaps brotli-compressed, and
@@ -1488,7 +1513,7 @@ class SkillsShSource(SkillSource):
         cache_key = "skills_sh_featured"
         cached = _read_index_cache(cache_key)
         if cached is not None:
-            return [SkillMeta(**item) for item in cached][:limit]
+            return [SkillMeta.from_dict(item) for item in cached][:limit]
 
         try:
             resp = httpx.get(self.BASE_URL, timeout=20)
@@ -1786,10 +1811,16 @@ class SkillsShSource(SkillSource):
         if repo:
             metadata["repo_url"] = f"https://github.com/{repo}"
         if isinstance(detail, dict):
-            for key in ("weekly_installs", "install_command", "repo_url", "detail_url", "security_audits"):
+            for key in ("install_command", "repo_url", "detail_url", "security_audits"):
                 value = detail.get(key)
                 if value:
                     metadata[key] = value
+            # weekly_installs is scraped as a display string ("1.2K"); store it
+            # as a structured int so the Layer-1 popularity axis can use it
+            # directly instead of re-parsing the description string.
+            weekly_installs = self._parse_install_count(detail.get("weekly_installs"))
+            if weekly_installs is not None:
+                metadata["weekly_installs"] = weekly_installs
         return metadata
 
     @staticmethod
@@ -1798,6 +1829,41 @@ class SkillsShSource(SkillSource):
         if not match:
             return None
         return match.group("count")
+
+    @staticmethod
+    def _parse_install_count(raw: Any) -> Optional[int]:
+        """Parse a skills.sh install count into a structured int.
+
+        Handles plain digits, thousands separators ("1,234"), and the abbreviated
+        "K" suffix skills.sh renders ("1.2K" -> 1200, "3K" -> 3000). Returns
+        ``None`` when the value is missing or unparseable, so callers can omit the
+        field rather than store a fabricated number — the Layer-1 popularity axis
+        treats a missing count as 0 (no penalty beyond absence).
+        """
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, float):
+            return int(raw)
+        if not isinstance(raw, str):
+            return None
+        text = raw.strip().replace(",", "")
+        if not text:
+            return None
+        multiplier = 1
+        if text[-1] in ("K", "k"):
+            multiplier = 1000
+            text = text[:-1]
+        elif text[-1] in ("M", "m"):
+            multiplier = 1_000_000
+            text = text[:-1]
+        try:
+            return int(round(float(text) * multiplier))
+        except ValueError:
+            return None
 
     @staticmethod
     def _extract_security_audits(html: str, identifier: str) -> Dict[str, str]:
@@ -2053,7 +2119,7 @@ class ClawHubSource(SkillSource):
         if cached is not None:
             return self._finalize_search_results(
                 query,
-                [SkillMeta(**s) for s in cached],
+                [SkillMeta.from_dict(s) for s in cached],
                 limit,
             )
 
@@ -2157,7 +2223,7 @@ class ClawHubSource(SkillSource):
         cache_key = f"clawhub_search_catalog_v1_{hashlib.md5(f'{query}|{limit}'.encode()).hexdigest()}"
         cached = _read_index_cache(cache_key)
         if cached is not None:
-            return [SkillMeta(**s) for s in cached][:limit]
+            return [SkillMeta.from_dict(s) for s in cached][:limit]
 
         catalog = self._load_catalog_index()
         if not catalog:
@@ -2171,7 +2237,7 @@ class ClawHubSource(SkillSource):
         cache_key = "clawhub_catalog_v1"
         cached = _read_index_cache(cache_key)
         if cached is not None:
-            return [SkillMeta(**s) for s in cached]
+            return [SkillMeta.from_dict(s) for s in cached]
 
         cursor: Optional[str] = None
         results: List[SkillMeta] = []
@@ -3011,6 +3077,7 @@ def _skill_meta_to_dict(meta: SkillMeta) -> dict:
         "path": meta.path,
         "tags": meta.tags,
         "extra": meta.extra,
+        "quality": placeholder_quality(),
     }
 
 
@@ -3448,6 +3515,16 @@ def _load_stale_index_cache() -> Optional[dict]:
     return None
 
 
+def _entry_quality_score(entry: dict) -> float:
+    """Layer-1 quality.score for ranking; 0 when absent (sorts last)."""
+    quality = entry.get("quality")
+    if isinstance(quality, dict):
+        score = quality.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            return float(score)
+    return 0.0
+
+
 class HermesIndexSource(SkillSource):
     """Skill source backed by the centralized Hermes Skills Index.
 
@@ -3496,25 +3573,32 @@ class HermesIndexSource(SkillSource):
         return "community"
 
     def search(self, query: str, limit: int = 10) -> List[SkillMeta]:
-        """Search the cached index.  Zero API calls."""
+        """Search the cached index.  Zero API calls.
+
+        Within the relevance match, results are ranked by the Layer-1
+        ``quality.score`` (descending) so the best skill surfaces first instead
+        of arbitrary string-match order.
+        """
         index = self._ensure_loaded()
         skills = index.get("skills", [])
         if not skills:
             return []
 
         if not query.strip():
-            # No query — return featured/popular
-            return [self._to_meta(s) for s in skills[:limit]]
+            # No query — return featured/popular, highest quality first.
+            ranked = sorted(skills, key=_entry_quality_score, reverse=True)
+            return [self._to_meta(s) for s in ranked[:limit]]
 
         query_lower = query.lower()
-        results: List[SkillMeta] = []
+        matches: List[dict] = []
         for s in skills:
             searchable = f"{s.get('name', '')} {s.get('description', '')} {' '.join(s.get('tags', []))}".lower()
             if query_lower in searchable:
-                results.append(self._to_meta(s))
-                if len(results) >= limit:
-                    break
-        return results
+                matches.append(s)
+        # Rank the full match set by quality.score before truncating, so the
+        # top-`limit` are the best matches, not the first `limit` encountered.
+        matches.sort(key=_entry_quality_score, reverse=True)
+        return [self._to_meta(s) for s in matches[:limit]]
 
     def fetch(self, identifier: str) -> Optional[SkillBundle]:
         """Fetch a skill using the resolved path from the index.
@@ -3591,6 +3675,12 @@ class HermesIndexSource(SkillSource):
 
     @staticmethod
     def _to_meta(entry: dict) -> SkillMeta:
+        # Carry the Layer-1 quality block into extra (without mutating the index
+        # entry) so callers can read the score the result was ranked by.
+        extra = dict(entry.get("extra") or {})
+        quality = entry.get("quality")
+        if isinstance(quality, dict):
+            extra.setdefault("quality", quality)
         return SkillMeta(
             name=entry.get("name", ""),
             description=entry.get("description", ""),
@@ -3600,7 +3690,7 @@ class HermesIndexSource(SkillSource):
             repo=entry.get("repo"),
             path=entry.get("path"),
             tags=entry.get("tags", []),
-            extra=entry.get("extra", {}),
+            extra=extra,
         )
 
 

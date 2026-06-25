@@ -102,8 +102,14 @@ SCORE_DENOM = LAYER1_MAX + LAYER2_MAX  # = 110
 # Synthetic skills.sh placeholder descriptions — these carry no real signal.
 _SYNTHETIC_DESC_RE = re.compile(r"^Indexed by skills\.sh from ")
 
-# Trigger cues that signal a usable description.
-_TRIGGER_CUE_RE = re.compile(r"\buse this when\b|\bfor\s+\w", re.IGNORECASE)
+# Trigger cues that signal a usable description. Kept discriminating on purpose:
+# a bare "for <word>" matches almost any English sentence, so it would award the
+# cue points to nearly everything and stop being a signal. Require a real usage
+# phrase or a "for <gerund>" task cue.
+_TRIGGER_CUE_RE = re.compile(
+    r"\buse (this|it|when|to)\b|\bfor \w+ing\b|\btriggers? on\b|\bhelps? (you|the user)\b",
+    re.IGNORECASE,
+)
 
 # Any ${...} token; the HERMES_* ones are intentionally unresolved at rest
 # (agent/skill_preprocessing.py) and must NOT be penalised.
@@ -157,10 +163,12 @@ def _token_hygiene(text: Optional[str]) -> float:
     """Return a <= 0 deduction for unresolved ``${...}`` tokens.
 
     The whitelist (``HERMES_SKILL_DIR`` / ``HERMES_SESSION_ID``) is exempt.
-    Index entries usually carry no SKILL.md body, so callers pass whatever text
-    fields exist (typically just the description). With no offending token — or
-    no text at all — this is a no-op (returns 0). Document choice: we apply the
-    check to every text field the entry exposes and never fabricate a body.
+    Token hygiene is a *body* check: an unresolved ``${...}`` matters in skill
+    instructions, not in a one-line marketing description (a description like
+    "Expands ${VAR} in configs" is fine prose). Index entries carry no body, so
+    callers pass only body/content fields — making this a no-op today — and a
+    description is never penalised for mentioning a token. With no offending
+    token, or no text, this returns 0.
     """
     if not text:
         return 0.0
@@ -175,13 +183,14 @@ def _token_hygiene(text: Optional[str]) -> float:
 
 
 def _entry_text_fields(entry: Dict[str, Any]) -> str:
-    """Collect the text fields an index entry exposes for token-hygiene scan.
+    """Collect the body text an index entry exposes for token-hygiene scan.
 
-    Index entries do not carry a SKILL.md body; we scan the description and any
-    ``body``/``content`` field that a future entry shape might add (no-op today).
+    Token hygiene applies to skill *bodies*, not descriptions (see
+    ``_token_hygiene``). Index entries carry no SKILL.md body, so this scans only
+    ``body``/``content`` if a future entry shape adds them — a no-op today.
     """
     parts: List[str] = []
-    for key in ("description", "body", "content"):
+    for key in ("body", "content"):
         val = entry.get(key)
         if isinstance(val, str):
             parts.append(val)

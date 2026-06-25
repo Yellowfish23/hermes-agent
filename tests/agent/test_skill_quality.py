@@ -161,6 +161,30 @@ def test_token_hygiene_noop_when_no_text_field():
     assert q["structural"] >= 0
 
 
+def test_description_excluded_from_token_scan():
+    """P2 regression: a ${...} in the user-facing description must NOT be penalised."""
+    from agent.skill_quality import _entry_text_fields, _token_hygiene
+    entry = {"description": "Expands ${VAR} placeholders in config files."}
+    assert _entry_text_fields(entry) == ""  # description is not body text
+    assert _token_hygiene(_entry_text_fields(entry)) == 0
+    # End-to-end: a token in the description doesn't dock structural.
+    with_token = _score(_entry(
+        description=(
+            "Expands ${VAR} placeholders in configs. Use this when you need to "
+            "render templated configuration into final output for deployment."
+        )
+    ))
+    assert with_token["structural"] == _score(_entry())["structural"]
+
+
+def test_trigger_cue_requires_real_usage_phrase():
+    """P3 regression: a bare 'for <noun>' is not a trigger cue; usage phrases are."""
+    from agent.skill_quality import _TRIGGER_CUE_RE
+    assert not _TRIGGER_CUE_RE.search("A formatter for output files.")
+    assert _TRIGGER_CUE_RE.search("Use this when you need it.")
+    assert _TRIGGER_CUE_RE.search("Great for parsing logs.")  # for <gerund>
+
+
 # ── Popularity ─────────────────────────────────────────────────────────────
 
 def test_popularity_zero_when_missing():
